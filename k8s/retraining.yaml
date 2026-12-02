@@ -1,0 +1,80 @@
+# Weekly retraining job + the serving deployment that follows the "champion" alias.
+#   kubectl apply -f k8s/
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: fraud-model
+  namespace: ml
+data:
+  MLFLOW_TRACKING_URI: http://mlflow.ml.svc.cluster.local:5000
+  MODEL_URI: models:/fraud-detector@champion
+  WANDB_PROJECT: fraud-detector
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: fraud-retraining-loop
+  namespace: ml
+spec:
+  schedule: "0 3 * * 1"            # every Monday 03:00, after the week's labels land
+  concurrencyPolicy: Forbid          # never two trainings at once
+  successfulJobsHistoryLimit: 4
+  failedJobsHistoryLimit: 4
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 3600
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: retrain
+              image: ghcr.io/example/model-retraining-loop:latest
+              command: ["python", "-m", "retrain.loop"]
+              envFrom:
+                - configMapRef: { name: fraud-model }
+                - secretRef: { name: wandb-api-key, optional: true }
+              resources:
+                requests: { cpu: "1", memory: 2Gi }
+                limits: { cpu: "2", memory: 4Gi }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fraud-model-serving
+  namespace: ml
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: fraud-model } }
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
+  template:
+    metadata:
+      labels: { app: fraud-model }
+      annotations: { prometheus.io/scrape: "true", prometheus.io/port: "8080" }
+    spec:
+      containers:
+        - name: server
+          image: ghcr.io/mlflow/mlflow:v2.17.0
+          command: ["mlflow", "models", "serve", "-m", "$(MODEL_URI)", "-h", "0.0.0.0", "-p", "8080", "--env-manager", "local"]
+          envFrom: [{ configMapRef: { name: fraud-model } }]
+          ports: [{ containerPort: 8080 }]
+          readinessProbe: { httpGet: { path: /ping, port: 8080 }, initialDelaySeconds: 20, periodSeconds: 10 }
+          livenessProbe: { httpGet: { path: /health, port: 8080 }, initialDelaySeconds: 60, periodSeconds: 20 }
+          resources:
+            requests: { cpu: 250m, memory: 512Mi }
+            limits: { cpu: "1", memory: 1Gi }
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: fraud-model-serving
+  namespace: ml
+spec:
+  scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: fraud-model-serving }
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource: { name: cpu, target: { type: Utilization, averageUtilization: 70 } }

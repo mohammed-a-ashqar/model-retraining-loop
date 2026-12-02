@@ -1,0 +1,5 @@
+numpy
+scikit-learn
+mlflow>=3.18
+pytest
+wandb  # optional, used when WANDB_PROJECT is set
